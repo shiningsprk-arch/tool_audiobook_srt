@@ -62,6 +62,14 @@ def test_locales_are_complete_enough():
 def test_requirements_pin_compatible_av():
     lock = open(os.path.join(ROOT, "backend", "requirements.lock"), encoding="utf-8").read()
     assert "av==18.1.0" in lock
+    assert "opencc-python-reimplemented==0.1.7" in lock
+
+
+def test_manifest_revision_matches_tool_info():
+    manifest = _manifest()
+    source = open(os.path.join(ROOT, "backend", "tool.py"), encoding="utf-8").read()
+    assert '"revision": "%s"' % manifest["revision"] in source
+    assert '"publish_date": "%s"' % manifest["publish_date"] in source
 
 
 def test_source_validation_passes():

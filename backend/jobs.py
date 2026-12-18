@@ -13,6 +13,7 @@ import shutil
 import threading
 import time
 
+from . import env as env_module
 from . import scan
 from . import srt as SRT
 from . import tasks
@@ -179,10 +180,9 @@ def _nice_argv(argv):
 
 
 def _worker_env(vendor, options):
-    env = dict(os.environ)
-    env["PYTHONPATH"] = vendor + os.pathsep + env.get("PYTHONPATH", "")
+    env = env_module._child_env()
+    env["PYTHONPATH"] = vendor
     env["PYTHONUNBUFFERED"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["TOKENIZERS_PARALLELISM"] = "false"
     env["HF_HUB_DISABLE_XET"] = "1"

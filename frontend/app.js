@@ -310,14 +310,23 @@
     dom.purgeBtn.textContent = i18n.t(state.purging ? 'purgeBusy' : 'purgeButton');
 
     var installed = (state.overview.models || []).filter(function (model) { return model.installed; });
+    var warnings = env.warnings || [];
+    var warnText = warnings.length
+      ? i18n.t('alertEnvWarnings', { list: warnings.join('; ') })
+      : '';
     if (!env.ready) {
       dom.envAlert.hidden = false;
       dom.envAlert.className = 'mb-alert mb-alert--warning';
-      dom.envAlert.textContent = i18n.t('alertDepsMissing') + (env.error ? ' — ' + env.error : '');
+      dom.envAlert.textContent = i18n.t('alertDepsMissing') + (env.error ? ' — ' + env.error : '') +
+        (warnText ? ' — ' + warnText : '');
     } else if (!installed.length) {
       dom.envAlert.hidden = false;
       dom.envAlert.className = 'mb-alert mb-alert--warning';
-      dom.envAlert.textContent = i18n.t('alertNoModel');
+      dom.envAlert.textContent = i18n.t('alertNoModel') + (warnText ? ' — ' + warnText : '');
+    } else if (warnText) {
+      dom.envAlert.hidden = false;
+      dom.envAlert.className = 'mb-alert mb-alert--warning';
+      dom.envAlert.textContent = warnText;
     } else {
       dom.envAlert.hidden = true;
     }

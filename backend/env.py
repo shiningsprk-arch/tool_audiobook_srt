@@ -17,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import tasks as _tasks
 from .tasks import Cancelled
 
 DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
@@ -65,6 +66,18 @@ DEFAULT_MODEL = "small"
 _CHUNK = 1024 * 1024
 _probe_cache = {}
 _probe_lock = threading.Lock()
+_interpreter_cache = {}
+_interpreter_lock = threading.Lock()
+_INTERPRETER_ERROR_TTL = 30.0
+_CHILD_ENV_STRIP = (
+    "_PYI_", "PYINSTALLER_RESET_ENVIRONMENT", "PYTHONHOME", "PYTHONPATH",
+)
+# 桌面冻结后端运行时会为自身设置动态库搜索路径；独立的 tool-python 不应继承，
+# 否则 pip 安装的 manylinux wheel 可能误加载后端 _internal 里的同名库。
+_LOADER_ENV_STRIP = (
+    "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+    "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
+)
 
 
 class EnvError(RuntimeError):
@@ -76,9 +89,177 @@ def _check_cancel(op):
         raise Cancelled("已取消")
 
 
-def platform_tag():
-    machine = (platform.machine() or "unknown").lower().replace("amd64", "x86_64")
-    return "py%d%d-%s-%s" % (sys.version_info[0], sys.version_info[1], sys.platform, machine)
+def _windows_no_window():
+    """Windows 无控制台进程里起子进程（pip/probe/worker）时避免弹黑框。"""
+    if os.name != "nt":
+        return {}
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
+def _uses_bundled_python(environ):
+    return bool(
+        str(environ.get("MYBOOKS_TOOL_PYTHON") or "").strip()
+        or environ.get("MYBOOKS_DESKTOP") == "1"
+    )
+
+
+def _child_env(base=None):
+    """给工具子进程的干净环境：剥离宿主 PyInstaller 标记与 Python 路径污染。
+
+    桌面态（``MYBOOKS_DESKTOP``/``MYBOOKS_TOOL_PYTHON``）额外剥离 PyInstaller 注入的
+    动态库搜索/预加载变量，避免污染随包工具 Python 及其依赖；容器/源码态保留用户
+    原有环境。统一禁用字节码写入，避免在只读安装目录里尝试写 ``__pycache__`` 或
+    改动已签名的 macOS 应用包。
+    """
+    env = dict(os.environ if base is None else base)
+    strip_loader = _uses_bundled_python(env)
+    for key in list(env):
+        if key.startswith("_PYI_") or key in _CHILD_ENV_STRIP:
+            env.pop(key, None)
+        elif strip_loader and key in _LOADER_ENV_STRIP:
+            env.pop(key, None)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def python_executable():
+    """实际使用的 Python 解释器。
+
+    桌面版后端是 PyInstaller 冻结 exe（``sys.executable`` 不是 Python），宿主通过
+    ``MYBOOKS_TOOL_PYTHON`` 指向随包独立解释器；容器/开发态未设置时回退当前进程
+    解释器，行为与旧版一致。读入时统一去引号/展开 ~/转绝对路径，避免 worker 的
+    cwd 与后端不同导致相对路径失效。
+    """
+    explicit = str(os.environ.get("MYBOOKS_TOOL_PYTHON") or "").strip()
+    if len(explicit) >= 2 and explicit[0] == explicit[-1] and explicit[0] in ("'", '"'):
+        explicit = explicit[1:-1].strip()
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    return sys.executable
+
+
+def _query_interpreter(python_exe):
+    code = (
+        "import json, platform, sys; "
+        "print(json.dumps({"
+        "'version': sys.version.split()[0], "
+        "'version_info': [sys.version_info[0], sys.version_info[1]], "
+        "'platform': sys.platform, "
+        "'machine': platform.machine()}))"
+    )
+    try:
+        result = subprocess.run(
+            [python_exe, "-I", "-B", "-c", code],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=30, env=_child_env(),
+            **_windows_no_window(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    output = result.stdout.decode("utf-8", "replace").strip()
+    if not output:
+        return None
+    try:
+        data = json.loads(output.splitlines()[-1])
+    except (TypeError, ValueError):
+        return None
+    if not _valid_interpreter_info(data):
+        return None
+    return data
+
+
+def _valid_interpreter_info(data):
+    if not isinstance(data, dict):
+        return False
+    version_info = data.get("version_info")
+    if not isinstance(version_info, (list, tuple)) or len(version_info) < 2:
+        return False
+    try:
+        int(version_info[0])
+        int(version_info[1])
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(data.get("platform"), str) or not data.get("platform"):
+        return False
+    if not isinstance(data.get("machine"), str):
+        return False
+    version = data.get("version")
+    return version is None or isinstance(version, str)
+
+
+def _same_executable(left, right):
+    try:
+        return os.path.normcase(os.path.abspath(left)) == os.path.normcase(
+            os.path.abspath(right))
+    except (OSError, ValueError):
+        return False
+
+
+def _interpreter_key(python_exe):
+    try:
+        stat = os.stat(python_exe)
+        return (os.path.abspath(python_exe), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return (str(python_exe), 0, 0)
+
+
+def interpreter_info(python_exe=None):
+    """描述所选解释器（版本/平台标签/展示用）；本地解释器不额外起子进程。"""
+    exe = python_exe or python_executable()
+    if _same_executable(exe, sys.executable):
+        return {
+            "exe": exe,
+            "version": sys.version.split()[0],
+            "version_info": [sys.version_info[0], sys.version_info[1]],
+            "platform": sys.platform,
+            "machine": platform.machine(),
+        }
+    key = _interpreter_key(exe)
+    with _interpreter_lock:
+        cached = _interpreter_cache.get(key)
+        if cached is not None:
+            data, expires_at = cached
+            if expires_at is None or time.time() < expires_at:
+                return dict(data)
+    data = _query_interpreter(exe)
+    if _valid_interpreter_info(data):
+        data = dict(data)
+        data["exe"] = exe
+        with _interpreter_lock:
+            _interpreter_cache[key] = (dict(data), None)
+        return data
+    # 查询失败不要伪装成宿主平台并永久缓存：短 TTL 后重试，版本字段留空。
+    data = {
+        "exe": exe,
+        "version": "",
+        "version_info": [sys.version_info[0], sys.version_info[1]],
+        "platform": sys.platform,
+        "machine": platform.machine(),
+        "error": "无法查询解释器信息",
+    }
+    with _interpreter_lock:
+        current = _interpreter_cache.get(key)
+        if current is not None and current[1] is None:
+            # 并发查询里已有成功结果，不要用失败覆盖成功缓存。
+            return dict(current[0])
+        # TTL 从查询完成时刻起算，避免查询自身耗时（最长 30s）吃掉整个缓存期。
+        _interpreter_cache[key] = (
+            dict(data), time.time() + _INTERPRETER_ERROR_TTL)
+    return data
+
+
+def platform_tag(python_exe=None):
+    info = interpreter_info(python_exe)
+    version_info = info.get("version_info") or [
+        sys.version_info[0], sys.version_info[1]]
+    machine = (info.get("machine") or "unknown").lower().replace("amd64", "x86_64")
+    return "py%d%d-%s-%s" % (
+        int(version_info[0]), int(version_info[1]),
+        info.get("platform") or sys.platform, machine)
 
 
 def data_root(tool_data_root, tool_id):
@@ -128,7 +309,8 @@ def pip_available(python_exe):
         result = subprocess.run(
             [python_exe, "-m", "pip", "--version"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, timeout=30,
+            stderr=subprocess.STDOUT, timeout=30, env=_child_env(),
+            **_windows_no_window(),
         )
     except (OSError, subprocess.SubprocessError):
         return False, ""
@@ -138,6 +320,8 @@ def pip_available(python_exe):
 
 _PROBE_CODE = r"""
 import json, sys
+if len(sys.argv) > 1 and sys.argv[1]:
+    sys.path.insert(0, sys.argv[1])
 info = {"python": sys.version.split()[0], "packages": {}}
 try:
     import faster_whisper
@@ -159,6 +343,18 @@ try:
     info["packages"]["onnxruntime"] = getattr(onnxruntime, "__version__", "?")
 except Exception:
     pass
+try:
+    import opencc
+    version = getattr(opencc, "__version__", None)
+    if not version:
+        try:
+            from importlib.metadata import version as _dist_version
+            version = _dist_version("opencc-python-reimplemented")
+        except Exception:
+            version = "?"
+    info["packages"]["opencc"] = str(version)
+except Exception as err:
+    info["warnings"] = ["opencc: %s" % err]
 print(json.dumps(info, ensure_ascii=False))
 """
 
@@ -185,20 +381,21 @@ def probe_env(python_exe, vendor, timeout=90):
         dir_key = os.stat(vendor).st_mtime
     except OSError:
         dir_key = 0
-    cache_key = (vendor, meta_key, dir_key, python_exe)
+    cache_key = (vendor, meta_key, dir_key, python_exe, _interpreter_key(python_exe))
     with _probe_lock:
         if cache_key in _probe_cache:
             return dict(_probe_cache[cache_key])
 
-    env = dict(os.environ)
-    env["PYTHONPATH"] = vendor + os.pathsep + env.get("PYTHONPATH", "")
+    env = _child_env()
+    env["PYTHONPATH"] = vendor
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     try:
         result = subprocess.run(
-            [python_exe, "-c", _PROBE_CODE],
+            [python_exe, "-B", "-c", _PROBE_CODE, vendor],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, timeout=timeout, env=env,
+            **_windows_no_window(),
         )
         output = result.stdout.decode("utf-8", "replace").strip()
         error = result.stderr.decode("utf-8", "replace").strip()
@@ -272,8 +469,7 @@ def install_deps(python_exe, tool_dir, vendor, pip_index, op):
         argv.extend(["--index-url", pip_index])
     argv.extend(["-r", requirements])
 
-    env = dict(os.environ)
-    env["PYTHONIOENCODING"] = "utf-8"
+    env = _child_env()
     env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     op.log("开始安装依赖：%s" % " ".join(argv))
     if pip_index:
@@ -285,11 +481,10 @@ def install_deps(python_exe, tool_dir, vendor, pip_index, op):
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
     try:
         with open(log_path, "w", encoding="utf-8") as log_handle:
-            proc = subprocess.Popen(
+            proc = _tasks.popen_group(
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, bufsize=1,
                 encoding="utf-8", errors="replace", env=env,
-                start_new_session=(os.name == "posix"),
             )
             op.attach_process(proc)
             for line in proc.stdout:
@@ -322,10 +517,11 @@ def install_deps(python_exe, tool_dir, vendor, pip_index, op):
         if not check.get("ok"):
             raise EnvError("依赖装好了但 import faster_whisper 失败：%s" % check.get("error"))
 
+        info = interpreter_info(python_exe)
         meta = {
             "installed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "platform": platform_tag(),
-            "python": sys.version,
+            "platform": platform_tag(python_exe),
+            "python": info.get("version") or sys.version,
             "python_exe": python_exe,
             "pip_index": pip_index or "",
             "packages": check.get("packages") or {},
@@ -340,8 +536,7 @@ def install_deps(python_exe, tool_dir, vendor, pip_index, op):
         os.replace(staging, vendor)
         if os.path.isdir(old):
             shutil.rmtree(old, ignore_errors=True)
-        with _probe_lock:
-            _probe_cache.clear()
+        clear_probe_cache()
         op.log("依赖安装完成：%s" % vendor)
         op.set_progress(100, "依赖可用")
         return meta
@@ -549,9 +744,15 @@ def download_model(name, root, endpoint, op):
     return final
 
 
+def clear_interpreter_cache():
+    with _interpreter_lock:
+        _interpreter_cache.clear()
+
+
 def clear_probe_cache():
     with _probe_lock:
         _probe_cache.clear()
+    clear_interpreter_cache()
 
 
 def _remove_entry(path, is_dir):

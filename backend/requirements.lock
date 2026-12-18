@@ -6,3 +6,5 @@ faster-whisper==1.2.1
 # faster-whisper 1.2.1 仍调用 av.open(..., metadata_errors="ignore")；
 # PyAV 19 删除了该参数（open() got an unexpected keyword argument），故钉在 18.x。
 av==18.1.0
+# 中文繁→简后处理（worker.py 可选 import opencc；纯 Python wheel，无编译依赖）。
+opencc-python-reimplemented==0.1.7

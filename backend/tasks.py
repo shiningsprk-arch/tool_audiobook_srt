@@ -3,6 +3,7 @@
 
 槽位彼此独立：装依赖 / 下模型 / 转写各占一个；具体互斥规则由调用方判断。
 """
+import atexit
 import collections
 import logging
 import os
@@ -26,21 +27,42 @@ class Cancelled(RuntimeError):
 def _kill_process_tree(proc):
     if proc is None or proc.poll() is not None:
         return
+    if os.name == "nt":
+        def _win_kill():
+            try:
+                result = subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                )
+                if result.returncode == 0:
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+        threading.Thread(target=_win_kill, daemon=True).start()
+        return
     try:
-        if os.name == "posix":
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        else:
-            proc.terminate()
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
     except (OSError, ProcessLookupError):
-        pass
+        try:
+            proc.terminate()
+        except OSError:
+            pass
 
     def _force_kill():
         if proc.poll() is None:
             try:
-                if os.name == "posix":
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                else:
-                    proc.kill()
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except (OSError, ProcessLookupError):
                 pass
 
@@ -186,11 +208,38 @@ class Registry:
 
 REGISTRY = Registry()
 
+_ACTIVE_PROCS = set()
+_ACTIVE_LOCK = threading.Lock()
+
+
+def _cleanup_active_processes():
+    """POSIX 正常退出时终结仍存活的子进程组（异常崩溃由 worker 侧父进程看门狗兜底）。"""
+    with _ACTIVE_LOCK:
+        procs = list(_ACTIVE_PROCS)
+        _ACTIVE_PROCS.clear()
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                _kill_process_tree(proc)
+        except Exception:  # noqa: BLE001 - 退出清理不能抛异常
+            pass
+
+
+if os.name == "posix":
+    atexit.register(_cleanup_active_processes)
+
 
 def popen_group(argv, **kwargs):
     """起一个独立进程组，便于取消时整树结束。"""
     options = dict(kwargs)
     if os.name == "posix":
         options.setdefault("start_new_session", True)
+    elif os.name == "nt":
+        options.setdefault(
+            "creationflags", getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
     proc = subprocess.Popen(argv, **options)
+    with _ACTIVE_LOCK:
+        for old in [item for item in _ACTIVE_PROCS if item.poll() is not None]:
+            _ACTIVE_PROCS.discard(old)
+        _ACTIVE_PROCS.add(proc)
     return proc

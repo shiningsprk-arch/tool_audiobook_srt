@@ -22,11 +22,27 @@ m4b 内嵌章节共享同一个外挂字幕，时间轴按整条音轨的绝对�
 ## 安装
 
 1. 在 MyBooks 里开启开发者模式（`ENABLE_TOOLBOX_DEV_MODE`）
-2. 工具箱 → 上传工具包 → 选择 `dist/audiobook_srt-0.1.0.zip`
+2. 工具箱 → 上传工具包 → 选择 `dist/audiobook_srt-0.1.1.zip`
 3. **重启 MyBooks 容器/服务**（外置工具的导入与路由只在进程启动时挂载；只刷新浏览器不够）
 4. 打开「有声书字幕」→ 安装依赖 → 下载模型 → 选书转写
    前端资源带内容哈希版本号，更新工具后浏览器会自动取新 `app.js`；如仍看到旧布局，
    再硬刷新一次工具页。
+
+### 桌面版（Windows / macOS / Linux）
+
+桌面版后端是 PyInstaller 冻结 exe，`sys.executable` 不是 Python；各平台桌面安装包都自带独立的
+Python 3.13 + pip（Windows：`<安装目录>\tool-python\`；macOS / Linux：应用资源或安装目录下的
+`tool-python/`），后端通过 `MYBOOKS_TOOL_PYTHON` 把解释器路径交给工具。本工具优先用该解释器
+执行 `pip install --target` 与 worker 子进程；容器 / 源码开发态没有该变量时自动回退
+`sys.executable`，行为与旧版一致。依赖与模型仍落在工具数据目录（Docker：
+`/data/toolbox/audiobook_srt/`；桌面默认：数据目录下 `toolbox/audiobook_srt/`）。
+
+桌面态启动的工具子进程（解释器探测、pip、probe、worker、ffmpeg）会剥离宿主
+PyInstaller 注入的 `_PYI_*`、`LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` /
+`LD_PRELOAD` 等变量，并设置 `PYTHONDONTWRITEBYTECODE=1`（解释器探测额外加 `-B`），
+避免误加载后端 `_internal` 里的同名动态库或向只读/已签名的运行时目录写
+`__pycache__`；容器 / 源码态保留用户原有的动态库环境。POSIX 下 worker 会监视父进程，
+MyBooks 后端被强杀时自动退出；正常退出时清理仍存活的子进程组。
 
 ## 依赖放在哪里
 
@@ -47,11 +63,15 @@ m4b 内嵌章节共享同一个外挂字幕，时间轴按整条音轨的绝对�
 
 - 工具更新只替换 `/data/books/tools/audiobook_srt/`，依赖/模型不会重装重下。
 - 服务器进程**从不 import** faster-whisper；每个音频文件起独立 worker 子进程，
-  `PYTHONPATH` 指向 deps，取消=杀进程组，内存随进程退出释放。
+  `--vendor` 注入 deps 路径（同时设置 `PYTHONPATH`），取消=杀进程组，内存随进程退出释放。
+  Windows 嵌入版 Python 会忽略 `PYTHONPATH`，worker/probe 都靠显式参数把 vendor 插入 `sys.path`。
 - 依赖目录名带 Python/平台指纹。镜像升级到新 Python 大版本后，工具页会提示重新安装依赖。
 - 首次安装依赖约 250–350 MB。faster-whisper 直接依赖 6 个
   （`ctranslate2` / `huggingface-hub` / `tokenizers` / `onnxruntime` / `av` / `tqdm`），
+  另固定 `opencc-python-reimplemented==0.1.7` 做繁→简转换（纯 Python wheel，约 0.5 MB）；
   Linux 下 pip 实测解析 23 个包（2026-11-08，含传递依赖；版本随上游漂移）。
+  旧 Docker 依赖目录（升级前安装）没有 vendored OpenCC 时会使用宿主机系统 `opencc`，
+  重新点「安装依赖」后改为使用依赖目录中的固定版本。
 
 ### 一键卸载
 
@@ -132,8 +152,8 @@ https://hf-mirror.com/Systran/faster-whisper-small/resolve/main/vocabulary.txt
 - **字幕没出现**：确认 `.srt` 与音频同名、同目录；播放页刷新；VIP 配额开启时字幕与音频
   走同一鉴权（文件名保留 `0001_` 序号前缀即可与音频同权）。
 - **中文字幕是繁体**：这是 Whisper 模型本身的中文输出偏置，不是 faster-whisper 的开关。
-  工具默认用 OpenCC 做「繁→简」（MyBooks 基础镜像自带 OpenCC）；需要保留繁体就把「中文字形」
-  设为「不转换」。已经生成的繁体 SRT 需要重新转写或自行用 OpenCC 转换。
+  工具依赖里固定了 OpenCC（`opencc-python-reimplemented`）做「繁→简」；需要保留繁体就把
+  「中文字形」设为「不转换」。已经生成的繁体 SRT 需要重新转写或自行用 OpenCC 转换。
 - **表格列错位/还是旧样式**：先确认已重启 MyBooks 容器，再硬刷新工具页；新版前端资源
   带内容哈希，正常更新后不会再用到旧 `app.js`。
 - **下载的音频 zip 没有字幕**：工具在完成一本书后会删缓存 zip；若之前手动下载过，

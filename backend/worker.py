@@ -8,7 +8,9 @@ import argparse
 import importlib.util
 import json
 import os
+import signal
 import sys
+import threading
 import time
 import traceback
 
@@ -157,5 +159,38 @@ def main(argv=None):
         return 1
 
 
+def _start_parent_watchdog(interval=2.0):
+    """POSIX：父进程（MyBooks 后端）被强杀时自行结束，避免成为孤儿继续占用 CPU。
+
+    worker 由 ``start_new_session`` 起在独立进程组里；父进程死亡后会被重挂到
+    init/launchd，``getppid()`` 随之变化。Windows 由桌面后端的 Job Object 兜底。
+    """
+    if os.name != "posix":
+        return None
+    parent = os.getppid()
+    if parent <= 1:
+        return None
+
+    def watch():
+        while True:
+            time.sleep(interval)
+            if os.getppid() != parent:
+                try:
+                    os.killpg(os.getpgrp(), signal.SIGKILL)
+                except (OSError, AttributeError):
+                    pass
+                try:
+                    os.kill(os.getpid(), signal.SIGKILL)
+                except OSError:
+                    pass
+                os._exit(1)
+                return
+
+    thread = threading.Thread(target=watch, name="parent-watchdog", daemon=True)
+    thread.start()
+    return thread
+
+
 if __name__ == "__main__":
+    _start_parent_watchdog()
     sys.exit(main())

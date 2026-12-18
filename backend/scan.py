@@ -224,11 +224,15 @@ def probe_duration(path):
     if key in _duration_cache:
         return _duration_cache[key]
     try:
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NO_WINDOW", 0x08000000)
         result = subprocess.run(
             [probe, "-v", "error", "-show_entries", "format=duration",
              "-of", "default=nw=1:nk=1", path],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=20,
+            stderr=subprocess.DEVNULL, timeout=20, **kwargs,
         )
         value = float(result.stdout.decode("utf-8", "replace").strip())
         if value <= 0:

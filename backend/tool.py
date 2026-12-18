@@ -12,7 +12,6 @@
 """
 import logging
 import os
-import sys
 import threading
 import time
 
@@ -63,9 +62,9 @@ class AudiobookSrtTool(BaseTool):
             "tool_id": TOOL_ID,
             "name": "有声书字幕",
             "description": "用 faster-whisper 给有声书批量生成 SRT 字幕",
-            "revision": "0.1.0",
+            "revision": "0.1.1",
             "author": "黏菌",
-            "publish_date": "2026-11-08",
+            "publish_date": "2026-12-18",
             "core_api_version": "1.3.0",
             "repo_url": "https://github.com/shiningsprk-arch/tool_audiobook_srt",
         }
@@ -101,20 +100,26 @@ def _save_config(tool, updates):
 
 
 def _env_state(tool, base, config=None):
+    python_exe = env.python_executable()
+    info = env.interpreter_info(python_exe)
     vendor = env.vendor_dir(base)
-    probe = env.probe_env(sys.executable, vendor)
+    probe = env.probe_env(python_exe, vendor)
     meta = env.read_env_meta(vendor)
-    ok, pip_text = env.pip_available(sys.executable)
+    ok, pip_text = env.pip_available(python_exe)
+    warnings = list(probe.get("warnings") or [])
+    if info.get("error") and not probe.get("error"):
+        warnings.append(info["error"])
     return {
         "ready": bool(probe.get("ok")),
         "error": probe.get("error") or "",
         "vendor": vendor,
-        "platform": env.platform_tag(),
-        "python": sys.version.split()[0],
-        "python_exe": sys.executable,
+        "platform": env.platform_tag(python_exe),
+        "python": info.get("version") or "",
+        "python_exe": python_exe,
         "pip": ok,
         "pip_version": pip_text.splitlines()[0] if pip_text else "",
         "packages": probe.get("packages") or {},
+        "warnings": warnings,
         "installed_at": meta.get("installed_at") or "",
         "size": env.dir_size(env.deps_root(base)),
         "requirements": env.requirements_path(TOOL_DIR),
@@ -356,11 +361,15 @@ class InstallHandler(BaseHandler):
             return _error("params.invalid", str(err))
         config = _load_config(tool)
         pip_index = str(body.get("pip_index", config.get("pip_index") or "")).strip()
+        python_exe = env.python_executable()
+        info = env.interpreter_info(python_exe)
+        if info.get("error"):
+            return _error("env.python", _("工具 Python 解释器不可用：%s") % info["error"])
         vendor = env.vendor_dir(base)
         try:
             tasks.REGISTRY.start(
                 "install",
-                _install_runner(sys.executable, TOOL_DIR, vendor, pip_index),
+                _install_runner(python_exe, TOOL_DIR, vendor, pip_index),
                 label="安装依赖",
             )
         except RuntimeError as err:
@@ -539,7 +548,12 @@ class StartHandler(BaseHandler):
         model_path = env.model_dir(env.models_root(base), model_name)
         if not env.model_complete(model_path):
             return _error("model.missing", _("模型 %s 还没有下载完成") % model_name)
-        probe = env.probe_env(sys.executable, env.vendor_dir(base))
+        python_exe = env.python_executable()
+        info = env.interpreter_info(python_exe)
+        if info.get("error"):
+            return _error("env.python", _("工具 Python 解释器不可用：%s") % info["error"])
+        vendor = env.vendor_dir(base)
+        probe = env.probe_env(python_exe, vendor)
         if not probe.get("ok"):
             return _error("deps.missing", _("运行环境未就绪：%s") % (probe.get("error") or _("请先安装依赖")))
 
@@ -588,8 +602,8 @@ class StartHandler(BaseHandler):
         }
         runtime = {
             "data_root": base,
-            "python_exe": sys.executable,
-            "vendor": env.vendor_dir(base),
+            "python_exe": python_exe,
+            "vendor": vendor,
             "worker_path": WORKER_PATH,
             "model_dir": model_path,
             "cwd": base,
